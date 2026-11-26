@@ -21,7 +21,7 @@ Get a Telegram alert (SSID, IP addresses, approximate location, time, device inf
 1. Open the bot on Telegram (`@lappyalertnotifierbot`) and tap **Start**. It replies with your **Link Code**.
 2. Install and run:
    ```bash
-   curl -fsSL https://YOUR-RENDER-URL.onrender.com/download/kali-alert-ctl -o kali-alert-ctl
+   curl -fsSL https://lappy-alert-relay.onrender.com/download/kali-alert-ctl -o kali-alert-ctl
    chmod +x kali-alert-ctl
    sudo ./kali-alert-ctl
    ```
@@ -40,7 +40,7 @@ Requires NetworkManager and Python 3 (both are default on Kali).
    - Start: `node relay/server.js`
 4. Set environment variables: `BOT_TOKEN`, `LINK_SECRET` (long random string; never change it later), `BOT_USERNAME`, `GITHUB_URL`.
 5. Deploy. On start the relay registers the Telegram webhook automatically, so `/start` returns Link Codes.
-6. Optional: ping `https://YOUR-RENDER-URL.onrender.com/health` every 10 minutes (UptimeRobot) to avoid free-tier cold starts.
+6. Optional: ping `https://lappy-alert-relay.onrender.com/health` every 10 minutes (UptimeRobot) to avoid free-tier cold starts.
 
 ## Security notes
 
