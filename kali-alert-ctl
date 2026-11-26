@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""
+Lappy Alert Notifier - Linux client (needs NetworkManager + Python 3, both ship with Kali)
+
+  sudo ./kali-alert-ctl        interactive setup menu
+  kali-alert-ctl --test        send a test alert (root)
+
+Once set up, a NetworkManager dispatcher hook runs this same file with --notify
+every time the machine gets a network connection. The Telegram bot token is
+never on this machine: alerts go to the relay server, which talks to Telegram.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+VERSION = "2.0.0"
+# The relay's /download/kali-alert-ctl route replaces this with the real server URL.
+DEFAULT_RELAY = "https://YOUR-RENDER-URL.onrender.com"
+PLACEHOLDER = "YOUR-RENDER-URL"
+
+CONF_DIR = "/etc/lappy-alert"
+CONF_FILE = os.path.join(CONF_DIR, "config.json")
+BIN_PATH = "/usr/local/bin/kali-alert-ctl"
+DISPATCHER = "/etc/NetworkManager/dispatcher.d/99-lappy-alert"
+LOG_FILE = "/var/log/lappy-alert.log"
+
+DISPATCHER_SCRIPT = r"""#!/bin/bash
+# Lappy Alert Notifier - NetworkManager dispatcher hook (managed by kali-alert-ctl)
+IFACE="${1:-}"
+ACTION="${2:-}"
+
+case "$ACTION" in up|connectivity-change) ;; *) exit 0 ;; esac
+case "$IFACE" in lo|tun*|tap*|wg*|docker*|veth*|br-*|virbr*|vmnet*|vboxnet*) exit 0 ;; esac
+
+# debounce: one alert per 60 seconds
+STAMP=/run/lappy-alert.stamp
+NOW=$(date +%s)
+LAST=$(cat "$STAMP" 2>/dev/null || echo 0)
+if [ $((NOW - LAST)) -lt 60 ]; then exit 0; fi
+echo "$NOW" > "$STAMP"
+
+# run detached so the dispatcher can exit without killing the alert
+if command -v systemd-run >/dev/null 2>&1; then
+  systemd-run --no-block --quiet --collect --unit="lappy-alert-$NOW" \
+    /usr/local/bin/kali-alert-ctl --notify --iface "$IFACE"
+else
+  setsid nohup /usr/local/bin/kali-alert-ctl --notify --iface "$IFACE" >/dev/null 2>&1 &
+fi
+exit 0
+"""
+
+
+# ----------------------------------------------------------------- helpers
+def run(cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except Exception:
+        return ""
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def log(msg):
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write("%s %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def normalize_relay(url):
+    url = (url or "").strip().rstrip("/")
+    if url.endswith("/api/notify"):
+        url = url[: -len("/api/notify")]
+    if url and not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    return url
+
+
+def load_config():
+    try:
+        with open(CONF_FILE) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    cfg.setdefault("chat_id", "")
+    cfg.setdefault("key", "")
+    cfg["relay"] = normalize_relay(cfg.get("relay") or DEFAULT_RELAY)
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(CONF_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(CONF_FILE, 0o600)
+
+
+# ------------------------------------------------------- data collection
+def split_terse(line):
+    """Split an `nmcli -t` line on unescaped colons."""
+    fields, cur, i = [], "", 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            cur += line[i + 1]
+            i += 2
+            continue
+        if ch == ":":
+            fields.append(cur)
+            cur = ""
+        else:
+            cur += ch
+        i += 1
+    fields.append(cur)
+    return fields
+
+
+def wifi_info():
+    info = {"ssid": "", "bssid": "", "signal": "", "security": "", "channel": "", "frequency": ""}
+    out = run(["nmcli", "-t", "-f", "IN-USE,SSID,BSSID,SIGNAL,SECURITY,CHAN,FREQ", "dev", "wifi", "list"])
+    for line in out.splitlines():
+        f = split_terse(line)
+        if len(f) >= 7 and f[0].strip() == "*":
+            info.update(ssid=f[1], bssid=f[2], signal=f[3], security=f[4], channel=f[5], frequency=f[6])
+            break
+    if not info["ssid"]:
+        info["ssid"] = run(["iwgetid", "-r"]) or os.environ.get("CONNECTION_ID", "")
+    return info
+
+
+def battery():
+    for p in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        cap, status = read_file(p + "/capacity"), read_file(p + "/status")
+        if cap:
+            return cap + "%" + (" (%s)" % status if status else "")
+    return ""
+
+
+def os_name():
+    for line in read_file("/etc/os-release").splitlines():
+        if line.startswith("PRETTY_NAME="):
+            return line.split("=", 1)[1].strip('"')
+    return "Linux"
+
+
+def collect(iface_hint=""):
+    route = run(["ip", "-4", "route", "show", "default"])
+    m = re.search(r"default via (\S+) dev (\S+)", route)
+    gateway = m.group(1) if m else ""
+    iface = (m.group(2) if m else "") or iface_hint
+    local_ip = ""
+    if iface:
+        m2 = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", run(["ip", "-4", "-o", "addr", "show", "dev", iface]))
+        local_ip = m2.group(1) if m2 else ""
+    wireless = bool(iface) and os.path.isdir("/sys/class/net/%s/wireless" % iface)
+    now = datetime.now().astimezone()
+    data = {
+        "version": VERSION,
+        "connection": "wifi" if wireless else ("ethernet" if iface else "unknown"),
+        "interface": iface,
+        "local_ip": local_ip,
+        "gateway": gateway,
+        "mac": read_file("/sys/class/net/%s/address" % iface) if iface else "",
+        "hostname": socket.gethostname(),
+        "os": os_name(),
+        "battery": battery(),
+        "time_local": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "timezone": now.strftime("%Z (UTC%z)"),
+    }
+    data.update(wifi_info() if wireless else {})
+    return data
+
+
+# --------------------------------------------------------------- sending
+def send(url, body, deadline):
+    """POST to the relay, retrying while the network/relay wakes up (Render free tier sleeps)."""
+    end = time.time() + deadline
+    attempt = 0
+    last = "unknown error"
+    while True:
+        attempt += 1
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json", "User-Agent": "lappy-alert/" + VERSION},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=25):
+                return True, "Alert delivered."
+        except urllib.error.HTTPError as e:
+            try:
+                detail = json.loads(e.read().decode()).get("error", "")
+            except Exception:
+                detail = ""
+            last = "HTTP %d %s" % (e.code, detail)
+            if e.code < 500 and e.code != 429:  # permanent problem: don't retry
+                return False, last
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            last = "network error: %s" % getattr(e, "reason", e)
+        wait = min(5 * attempt, 20)
+        if time.time() + wait >= end:
+            return False, last
+        time.sleep(wait)
+
+
+def cmd_notify(iface="", test=False):
+    cfg = load_config()
+    if not cfg["chat_id"] or not cfg["key"]:
+        print("Not configured yet. Run: sudo kali-alert-ctl")
+        return 1
+    if not test:
+        time.sleep(3)  # let DHCP / Wi-Fi details settle
+    data = collect(iface)
+    data["test"] = bool(test)
+    ok, msg = send(cfg["relay"] + "/api/notify",
+                   {"chat_id": cfg["chat_id"], "key": cfg["key"], "data": data},
+                   deadline=45 if test else 300)
+    log(("TEST " if test else "") + ("OK" if ok else "FAILED: " + msg))
+    print(msg)
+    return 0 if ok else 1
+
+
+# ------------------------------------------------------------ install ops
+def install_hooks():
+    if not os.path.isdir(os.path.dirname(DISPATCHER)):
+        print("NetworkManager dispatcher directory not found. Is NetworkManager installed?")
+        return False
+    try:
+        me = os.path.realpath(sys.argv[0])
+        if me != os.path.realpath(BIN_PATH):
+            shutil.copyfile(me, BIN_PATH)
+        os.chmod(BIN_PATH, 0o755)
+        with open(DISPATCHER, "w") as f:
+            f.write(DISPATCHER_SCRIPT)
+        os.chmod(DISPATCHER, 0o755)
+    except OSError as e:
+        print("Install failed: %s" % e)
+        return False
+    run(["systemctl", "start", "NetworkManager-dispatcher.service"], timeout=15)
+    return True
+
+
+def cmd_uninstall():
+    if input("Remove Lappy Alert Notifier from this machine? [y/N]: ").strip().lower() != "y":
+        return
+    for p in (DISPATCHER, BIN_PATH, LOG_FILE):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    shutil.rmtree(CONF_DIR, ignore_errors=True)
+    print("Removed. Bye!")
+    sys.exit(0)
+
+
+LINK_RE = re.compile(r"^(\d{3,20}):([A-Za-z0-9]{16,128})$")
+
+
+def cmd_setup(cfg):
+    print("\n1) Open the bot in Telegram and tap START.")
+    print("2) The bot replies with your Link Code (looks like 123456789:ab12cd...).")
+    code = input("\nPaste your Link Code: ").strip()
+    m = LINK_RE.match(code)
+    if not m:
+        print("That doesn't look like a Link Code. Send /start to the bot and copy the whole code.")
+        return
+    cfg["chat_id"], cfg["key"] = m.group(1), m.group(2)
+    if PLACEHOLDER in cfg["relay"]:
+        cfg["relay"] = normalize_relay(input("Relay URL (e.g. https://my-relay.onrender.com): "))
+    save_config(cfg)
+    if install_hooks():
+        print("Saved. You'll get a Telegram alert whenever this machine connects to a network.")
+        if input("Send a test alert now? [Y/n]: ").strip().lower() != "n":
+            print("Sending (the free relay can take ~30s to wake up)...")
+            cmd_notify(test=True)
+
+
+def cmd_status(cfg):
+    ok = lambda b: "yes" if b else "NO"
+    print("\nChat ID     : %s" % (cfg["chat_id"] or "(not set)"))
+    print("Link key    : %s" % ("set" if cfg["key"] else "(not set)"))
+    print("Relay URL   : %s" % cfg["relay"])
+    print("Hook installed   : %s" % ok(os.path.exists(DISPATCHER)))
+    print("Binary installed : %s" % ok(os.path.exists(BIN_PATH)))
+    print("NetworkManager   : %s" % (run(["systemctl", "is-active", "NetworkManager"]) or "unknown"))
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(cfg["relay"] + "/health", timeout=60):
+            print("Relay reachable  : yes (%.1fs)" % (time.time() - t0))
+    except Exception as e:
+        print("Relay reachable  : NO (%s)" % getattr(e, "reason", e))
+    tail = read_file(LOG_FILE).splitlines()[-5:]
+    if tail:
+        print("\nRecent activity:\n  " + "\n  ".join(tail))
+
+
+def menu():
+    while True:
+        cfg = load_config()
+        print("\n=== Lappy Alert Notifier v%s ===" % VERSION)
+        print("Chat ID : %s" % (cfg["chat_id"] or "(not set)"))
+        print("Relay   : %s" % cfg["relay"])
+        print("1) Setup / change Link Code")
+        print("2) Change relay URL")
+        print("3) Send test alert")
+        print("4) Check status")
+        print("5) Uninstall")
+        print("6) Exit")
+        choice = input("\nSelect [1-6]: ").strip()
+        if choice == "1":
+            cmd_setup(cfg)
+        elif choice == "2":
+            url = normalize_relay(input("Relay URL (blank = keep current): "))
+            if url:
+                cfg["relay"] = url
+                save_config(cfg)
+                print("Saved.")
+        elif choice == "3":
+            print("Sending (the free relay can take ~30s to wake up)...")
+            cmd_notify(test=True)
+        elif choice == "4":
+            cmd_status(cfg)
+        elif choice == "5":
+            cmd_uninstall()
+        elif choice == "6":
+            return
+        else:
+            print("Enter a number from 1 to 6.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Lappy Alert Notifier")
+    ap.add_argument("--notify", action="store_true", help=argparse.SUPPRESS)  # used by the hook
+    ap.add_argument("--test", action="store_true", help="send a test alert and exit")
+    ap.add_argument("--iface", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--version", action="version", version=VERSION)
+    args = ap.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("Run as root: sudo ./kali-alert-ctl")
+    if args.notify or args.test:
+        sys.exit(cmd_notify(args.iface, test=args.test))
+    try:
+        menu()
+    except (KeyboardInterrupt, EOFError):
+        print()
+
+
+if __name__ == "__main__":
+    main()
