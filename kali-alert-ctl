@@ -14,7 +14,9 @@ import glob
 import json
 import os
 import re
+import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -22,7 +24,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 VERSION = "3.0.0"
@@ -34,6 +38,8 @@ CONF_FILE = CONF_DIR / "config.json"
 STATE_DIR = HOME / ".local" / "state" / "lappy-alert"
 LOG_FILE = STATE_DIR / "alert.log"
 SKIP_FILE = STATE_DIR / "skip_initial"
+PROFILE_DIR = CONF_DIR / "browser-profile"  # dedicated Chrome profile that remembers the location permission
+LOC_PORT = 47653  # fixed port so the browser remembers the permission for this exact address
 BIN_DIR = HOME / ".local" / "bin"
 BIN_PATH = BIN_DIR / "kali-alert-ctl"
 UNIT_DIR = HOME / ".config" / "systemd" / "user"
@@ -95,6 +101,9 @@ def load_config():
     cfg.setdefault("chat_id", "")
     cfg.setdefault("key", "")
     cfg.setdefault("precise_location", False)
+    cfg.setdefault("places", {})
+    cfg.setdefault("live_location", False)
+    cfg.setdefault("browser", "")
     return cfg
 
 
@@ -215,7 +224,193 @@ def collect(precise):
         data.update({k: active.get(k, "") for k in ("ssid", "bssid", "signal", "security", "channel", "frequency")})
     if precise:
         data["aps"] = aps
+        cfg = load_config()
+        live = background_fix(cfg["browser"]) if cfg.get("live_location") and cfg.get("browser") else None
+        key, _ = place_key()
+        place = (cfg.get("places") or {}).get(key) if key else None
+        if live:
+            data["saved_place"] = {**live, "name": "", "live": True}
+        elif place:
+            data["saved_place"] = {k: place.get(k) for k in ("lat", "lon", "accuracy", "name")}
     return data
+
+
+# ------------------------------------------------ saved places (browser location)
+LOCATE_HTML = """<!doctype html><meta charset="utf-8"><title>Lappy Alert - save this place</title>
+<body style="font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;line-height:1.6">
+<h2>Save this place</h2>
+<p>Click the button, then choose <b>Allow</b> when the browser asks for location access.
+The position is stored only on this computer and is sent with alerts whenever you connect to this network.</p>
+<button id="b" style="font-size:1.1rem;padding:10px 18px">Allow location</button>
+<p id="m"></p>
+<script>
+const T = new URLSearchParams(location.search).get('t');
+const m = document.getElementById('m');
+document.getElementById('b').onclick = () => {
+  m.textContent = 'Waiting for location...';
+  navigator.geolocation.getCurrentPosition(async p => {
+    const r = await fetch('/save', {method: 'POST', headers: {'X-Token': T, 'Content-Type': 'application/json'},
+      body: JSON.stringify({lat: p.coords.latitude, lon: p.coords.longitude, accuracy: p.coords.accuracy})});
+    m.textContent = r.ok ? 'Saved (accuracy about ' + Math.round(p.coords.accuracy) + ' m). You can close this tab and return to the terminal.'
+                         : 'Could not save: HTTP ' + r.status;
+  }, e => { m.textContent = 'Location failed: ' + e.message + ' - check the browser location permission.'; },
+  {enableHighAccuracy: true, timeout: 30000});
+};
+if (new URLSearchParams(location.search).get('auto')) document.getElementById('b').click();
+</script>"""
+
+LATLON_RE = re.compile(r"^\s*(-?\d{1,2}(?:\.\d+)?)\s*[, ]\s*(-?\d{1,3}(?:\.\d+)?)\s*$")
+
+
+def parse_latlon(text):
+    m = LATLON_RE.match(text or "")
+    if not m:
+        return None
+    lat, lon = float(m.group(1)), float(m.group(2))
+    if abs(lat) > 90 or abs(lon) > 180:
+        return None
+    return {"lat": lat, "lon": lon, "accuracy": 25}
+
+
+def place_key():
+    """Stable id of the network we are on: the router's MAC (falls back to the Wi-Fi BSSID)."""
+    routes = default_routes()
+    if not routes:
+        return None, None
+    iface, gw = routes[0]
+    m = re.search(r"lladdr (\S+)", run(["ip", "-4", "neigh", "show", gw, "dev", iface]))
+    if m:
+        return "gw:" + m.group(1).lower(), iface
+    active, _ = wifi_scan(rescan=False)
+    if active.get("bssid"):
+        return "bssid:" + active["bssid"].lower(), iface
+    return None, iface
+
+
+def find_chrome():
+    for name in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def launch_browser(url, chrome, headless):
+    if not chrome:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+        return None
+    cmd = [chrome, "--user-data-dir=%s" % PROFILE_DIR, "--no-first-run", "--no-default-browser-check"]
+    if headless:
+        cmd += ["--headless=new", "--disable-gpu", "--disable-extensions"]
+    return subprocess.Popen(cmd + [url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def capture_browser_location(timeout=150, chrome=None, headless=False):
+    """Serve a one-shot page on 127.0.0.1 so a browser can report its location (needs the user's Allow)."""
+    token = secrets.token_urlsafe(16)
+    result = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.split("?")[0] != "/":
+                self.send_error(404)
+                return
+            body = LOCATE_HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path != "/save" or self.headers.get("X-Token") != token:
+                self.send_error(403)
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(min(size, 2048)))
+                lat, lon, acc = float(data["lat"]), float(data["lon"]), float(data.get("accuracy") or 0)
+                if abs(lat) > 90 or abs(lon) > 180:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                self.send_error(400)
+                return
+            result.update(lat=lat, lon=lon, accuracy=max(1, int(acc)) if acc else None)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    try:
+        srv = HTTPServer(("127.0.0.1", LOC_PORT), Handler)
+    except OSError:
+        if headless:
+            return None
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+    srv.timeout = 1
+    url = "http://127.0.0.1:%d/?t=%s%s" % (srv.server_port, token, "&auto=1" if headless else "")
+    if not headless:
+        print("Opening your browser. If it doesn't open, visit:\n  %s" % url)
+    proc = launch_browser(url, chrome, headless)
+    end = time.time() + timeout
+    while not result and time.time() < end:
+        srv.handle_request()
+    srv.server_close()
+    if proc:
+        time.sleep(1.5)  # let the browser flush its saved permission to disk
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    return result or None
+
+
+def background_fix(chrome, timeout=30):
+    """Fresh position from a windowless Chrome. Works only after the one-time Allow in cmd_save_place."""
+    try:
+        return capture_browser_location(timeout=timeout, chrome=chrome, headless=True)
+    except Exception as e:
+        log("background location failed: %s" % e)
+        return None
+
+
+def cmd_save_place(cfg):
+    key, _ = place_key()
+    if not key:
+        print("Not connected to a network. Connect to the Wi-Fi you want to save, then try again.")
+        return
+    print("\n--- Save this place ---")
+    print("Free Wi-Fi databases often don't know home routers, so you can pin this network to an")
+    print("accurate position once. Later alerts on this network use it automatically.\n")
+    txt = input("Press Enter to use your browser, or paste 'latitude, longitude' (e.g. from Google Maps): ").strip()
+    if txt:
+        fix = parse_latlon(txt)
+        if not fix:
+            print("Couldn't read those coordinates. Example: 17.385044, 78.486671")
+            return
+    else:
+        chrome = find_chrome()
+        if not chrome:
+            print("(No Chrome/Chromium found - using your default browser. For automatic background location, install Google Chrome.)")
+        fix = capture_browser_location(chrome=chrome)
+        if fix and chrome and ask_yes("Also fetch a fresh location in the background (no window) on every connection?", default=True):
+            cfg["live_location"], cfg["browser"] = True, chrome
+            save_config(cfg)
+        if not fix:
+            print("No location received from the browser (Firefox on some Linux builds can't locate).")
+            txt = input("Paste 'latitude, longitude' instead (Enter to cancel): ").strip()
+            fix = parse_latlon(txt) if txt else None
+            if not fix:
+                return
+    name = input('Name for this place (e.g. Home): ').strip()[:40]
+    cfg.setdefault("places", {})[key] = {**fix, "name": name, "saved": datetime.now().strftime("%Y-%m-%d")}
+    save_config(cfg)
+    print("Saved%s. Accuracy about %s m." % (' "%s"' % name if name else "", fix.get("accuracy") or "?"))
 
 
 # --------------------------------------------------------------- sending
@@ -428,6 +623,8 @@ def cmd_setup(cfg):
         cfg["chat_id"], cfg["key"] = m.group(1), m.group(2)
     save_config(cfg)
     cmd_location(cfg)
+    if cfg["precise_location"] and ask_yes("Save where you are right now as an accurate place for this network?", default=True):
+        cmd_save_place(cfg)
     install_self()
     ensure_path()
     mode = start_background()
@@ -455,6 +652,9 @@ def cmd_status(cfg):
         print("Relay reachable    : NO (%s)" % getattr(e, "reason", e))
     _, aps = wifi_scan(rescan=False)
     print("Wi-Fi networks seen: %d" % len(aps))
+    print("Background location: %s" % ("on (%s)" % cfg["browser"] if cfg.get("live_location") else "off"))
+    places = cfg.get("places") or {}
+    print("Saved places       : %s" % (", ".join(p.get("name") or k for k, p in places.items()) or "none"))
     warn_legacy()
     tail = read_file(LOG_FILE).splitlines()[-5:]
     if tail:
@@ -490,26 +690,29 @@ def menu():
         print("Location : %s" % ("precise (Wi-Fi)" if cfg["precise_location"] else "approximate (IP)"))
         print("1) Setup / change Link Code")
         print("2) Location permission")
-        print("3) Send test alert")
-        print("4) Check status")
-        print("5) Uninstall")
-        print("6) Exit")
-        choice = input("\nSelect [1-6]: ").strip()
+        print("3) Save this place (accurate location)")
+        print("4) Send test alert")
+        print("5) Check status")
+        print("6) Uninstall")
+        print("7) Exit")
+        choice = input("\nSelect [1-7]: ").strip()
         if choice == "1":
             cmd_setup(cfg)
         elif choice == "2":
             cmd_location(cfg)
         elif choice == "3":
+            cmd_save_place(cfg)
+        elif choice == "4":
             print("Sending (the free relay can take ~30s to wake up)...")
             cmd_notify(test=True)
-        elif choice == "4":
-            cmd_status(cfg)
         elif choice == "5":
-            cmd_uninstall()
+            cmd_status(cfg)
         elif choice == "6":
+            cmd_uninstall()
+        elif choice == "7":
             return
         else:
-            print("Enter a number from 1 to 6.")
+            print("Enter a number from 1 to 7.")
 
 
 def main():
@@ -517,6 +720,7 @@ def main():
     ap.add_argument("--test", action="store_true", help="send a test alert and exit")
     ap.add_argument("--watch", action="store_true", help=argparse.SUPPRESS)  # used by the background service
     ap.add_argument("--remove-legacy", action="store_true", help="remove the old v2 system-wide install (needs sudo)")
+    ap.add_argument("--locate-test", action="store_true", help="test the background browser location and exit")
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
     if args.remove_legacy:
@@ -525,6 +729,13 @@ def main():
         sys.exit("Don't use sudo - run this as your normal user:  kali-alert-ctl")
     if args.watch:
         return watch()
+    if args.locate_test:
+        cfg = load_config()
+        if not cfg.get("browser"):
+            sys.exit("Background location is not set up. Run kali-alert-ctl > 3) Save this place first.")
+        print("Asking Chrome in the background (up to 30s)...")
+        print(background_fix(cfg["browser"]) or "No location returned - the browser permission may not have been granted.")
+        return
     if args.test:
         sys.exit(cmd_notify(test=True))
     try:

@@ -237,6 +237,17 @@ function sanitize(raw) {
   return {
     test: r.test === true,
     precise: r.precise === true,
+    saved: (() => {
+      const p = r.saved_place;
+      const lat = Number(p?.lat), lon = Number(p?.lon), acc = Number(p?.accuracy);
+      if (!p || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+      return {
+        lat, lon,
+        accuracy: Number.isFinite(acc) && acc > 0 && acc < 100000 ? Math.round(acc) : null,
+        name: clean(p.name, 40),
+        live: p.live === true,
+      };
+    })(),
     aps,
     connection: ["wifi", "ethernet"].includes(r.connection) ? r.connection : "unknown",
     ssid: clean(r.ssid, 64),
@@ -277,10 +288,14 @@ function buildMessage(d, publicIp, ipGeo, loc, address) {
   row("🔌", "Interface", d.interface);
   row("🏷", "MAC", d.mac);
 
-  if (loc?.source === "wifi") {
+  if (loc && loc.source !== "ip") {
     L.push("");
     row("📍", "Location", address || `${loc.lat.toFixed(5)}, ${loc.lon.toFixed(5)}`);
-    row("🎯", "Accuracy", loc.accuracy ? `±${loc.accuracy} m (Wi-Fi positioning)` : "Wi-Fi positioning");
+    const how =
+      loc.source === "browser" ? "live browser location"
+      : loc.source === "saved" ? `saved place${loc.name ? ' "' + loc.name + '"' : ""}, browser location`
+      : "Wi-Fi positioning";
+    row("🎯", "Accuracy", loc.accuracy ? `±${loc.accuracy} m (${how})` : how);
     row("🧭", "Coordinates", `${loc.lat.toFixed(6)}, ${loc.lon.toFixed(6)}`);
     row("🏢", "ISP", ipGeo?.isp);
     L.push(`🗺 <a href="https://www.google.com/maps?q=${loc.lat},${loc.lon}">Open in Maps</a>`);
@@ -357,7 +372,11 @@ app.post("/api/notify", async (req, res) => {
   const publicIp = clientIp(req);
 
   // Precise Wi-Fi location only if the user granted permission on their machine.
-  const [ipGeo, wifiLoc] = await Promise.all([ipGeolocate(publicIp), d.precise ? wifiLocate(d.aps) : null]);
+  const [ipGeo, wifiFix] = await Promise.all([
+    ipGeolocate(publicIp),
+    d.precise && !d.saved ? wifiLocate(d.aps) : null,
+  ]);
+  const wifiLoc = d.saved ? { ...d.saved, source: d.saved.live ? "browser" : "saved" } : wifiFix;
   const address = wifiLoc ? await reverseGeocode(wifiLoc.lat, wifiLoc.lon) : null;
   const text = buildMessage(d, publicIp, ipGeo, wifiLoc, address);
 
