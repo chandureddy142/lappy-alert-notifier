@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Lappy Alert Notifier – Telegram alerts when your laptop goes online</title>
-  <meta name="description" content="Get a Telegram message with SSID, IP, location and time whenever your Linux laptop connects to a network." />
+  <meta name="description" content="Get a Telegram message with Wi-Fi name, IP, precise location and time whenever your Linux laptop connects to a network." />
   <style>
     :root {
       --bg: #f8fafc; --card: #ffffff; --text: #0f172a; --muted: #475569;
@@ -42,7 +42,7 @@
 <body>
 <main>
   <h1>Lappy Alert Notifier</h1>
-  <p class="lead">Get a Telegram message the moment your Linux laptop connects to a network – with the Wi-Fi name, IP addresses, approximate location, and time.</p>
+  <p class="lead">Get a Telegram message the moment your Linux laptop connects to a network – with the Wi-Fi name, IP addresses, precise location on a map, and the time.</p>
 
   <div class="btns">
     <a class="btn primary" id="download" href="/download/kali-alert-ctl" download>⬇ Download the tool</a>
@@ -51,9 +51,9 @@
   </div>
 
   <div class="card">
-    <h2>Quick install</h2>
+    <h2>Quick install (no sudo)</h2>
     <div class="codebox"><button class="copy" data-copy="install">Copy</button><pre id="install"></pre></div>
-    <p style="color:var(--muted);margin:0">Works on Kali / Debian / Ubuntu with NetworkManager and Python 3 (already installed on Kali).</p>
+    <p style="color:var(--muted);margin:0">Works on Kali / Debian / Ubuntu with NetworkManager and Python 3 (already installed on Kali). After setup you can run <code class="i">kali-alert-ctl</code> from any folder.</p>
   </div>
 
   <div class="card">
@@ -61,9 +61,10 @@
     <ol>
       <li>Open the <a id="bot2" href="#" target="_blank" rel="noopener">Telegram bot</a> and tap <strong>Start</strong>. It replies with your personal <strong>Link Code</strong>.</li>
       <li>Download the tool using the button above (or the quick install command).</li>
-      <li>Run <code class="i">sudo ./kali-alert-ctl</code>, choose <strong>1) Setup / change Link Code</strong> and paste the code.</li>
-      <li>Choose <strong>3) Send test alert</strong> – you should get a Telegram message within a few seconds.</li>
-      <li>That's it. Every time the laptop connects to Wi-Fi or Ethernet, you get an alert.</li>
+      <li>Run it as your normal user – <strong>do not use sudo</strong>. Paste your Link Code when asked.</li>
+      <li>When asked <strong>Allow precise location?</strong> answer <strong>Y</strong> to get street-level positions instead of a city-level guess.</li>
+      <li>Choose <strong>Send test alert</strong> – you should get a Telegram message within a few seconds.</li>
+      <li>Done. The tool runs quietly in the background, restarts after reboot, and alerts you on every new connection.</li>
     </ol>
   </div>
 
@@ -72,7 +73,7 @@
     <ul>
       <li>Wi-Fi name (SSID), signal, security, channel, BSSID</li>
       <li>Local IP, public IP, gateway, interface, MAC address</li>
-      <li>Approximate location and ISP (looked up from the public IP)</li>
+      <li>Location: street address, accuracy radius and a map pin (or approximate city if you decline precise location)</li>
       <li>Device name, OS, battery level, date and time</li>
     </ul>
   </div>
@@ -80,10 +81,12 @@
   <div class="card">
     <h2>Privacy &amp; security</h2>
     <ul>
+      <li>Precise location only works if you grant permission during setup. You can turn it off any time from the menu.</li>
+      <li>It uses nearby Wi-Fi networks (MAC addresses and signal strength) – the same method phones use – and a location service converts them to coordinates. Laptops have no GPS, so accuracy is typically tens of metres in cities.</li>
       <li>The Telegram bot token lives only on the relay server – it is never in the download.</li>
       <li>Each user gets a private Link Code; alerts can only be delivered to the chat that code belongs to.</li>
-      <li>The relay does not store alerts or user data. Location is approximate (based on IP).</li>
-      <li>Uninstall anytime from the menu: <code class="i">sudo kali-alert-ctl</code> → <strong>5) Uninstall</strong>.</li>
+      <li>The relay does not store alerts, locations or user data.</li>
+      <li>Uninstall anytime: <code class="i">kali-alert-ctl</code> → <strong>5) Uninstall</strong>.</li>
     </ul>
   </div>
 
@@ -92,11 +95,9 @@
 
 <script>
   const origin = location.origin;
-  const installCmd =
+  document.getElementById("install").textContent =
     `curl -fsSL ${origin}/download/kali-alert-ctl -o kali-alert-ctl\n` +
-    `chmod +x kali-alert-ctl\n` +
-    `sudo ./kali-alert-ctl`;
-  document.getElementById("install").textContent = installCmd;
+    `python3 kali-alert-ctl`;
 
   fetch("/api/config").then((r) => r.json()).then((c) => {
     document.getElementById("github").href = c.githubUrl;

@@ -10,14 +10,25 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // ---------- config (all secrets come from environment variables) ----------
 const PORT = process.env.PORT || 3000;
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
-// Key material for per-user Link Codes. Set this explicitly on Render and never change it
+// Key material for per-user Link Codes. Set explicitly on Render and never change it
 // (changing it invalidates every user's Link Code).
 const LINK_SECRET = process.env.LINK_SECRET || BOT_TOKEN;
 const BOT_USERNAME = (process.env.BOT_USERNAME || "lappyalertnotifierbot").replace(/^@/, "");
 const GITHUB_URL = process.env.GITHUB_URL || "https://github.com/YOUR_GITHUB_USERNAME/lappy-alert-notifier";
 const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || "").replace(/\/+$/, "");
+// Optional but strongly recommended: Google "Geolocation API" key for accurate Wi-Fi positioning.
+const GOOGLE_KEY = process.env.GOOGLE_GEOLOCATION_KEY || "";
+// Free alternative: Unwired Labs LocationAPI "Developer" plan token (https://locationapi.org).
+const UNWIRED_TOKEN = process.env.UNWIRED_TOKEN || "";
+const UNWIRED_REGION = process.env.UNWIRED_REGION || "us1"; // e.g. us1, eu1, ap1 - see your dashboard
+const UA = `lappy-alert-relay/3.0 (${GITHUB_URL})`; // Beacon DB asks every client to identify itself
+const MAX_ACCURACY_M = 2000; // anything vaguer than this is really a cell/IP guess, not Wi-Fi positioning
 
 if (!BOT_TOKEN) console.warn("WARNING: BOT_TOKEN is not set - alerts will fail.");
+console.log(
+  "Wi-Fi location providers:",
+  [GOOGLE_KEY && "Google", UNWIRED_TOKEN && "Unwired Labs", "Beacon DB"].filter(Boolean).join(" -> "),
+);
 
 const hmac = (msg) => crypto.createHmac("sha256", LINK_SECRET).update(msg).digest("hex");
 const linkKey = (chatId) => hmac("link:" + chatId).slice(0, 32);
@@ -72,12 +83,22 @@ async function tg(method, params) {
   return { status: r.status, ok: r.ok && data.ok === true, data };
 }
 
-// ---------- IP -> approximate location (server-side, so the client can't fake it) ----------
-const geoCache = new Map();
-async function geolocate(ip) {
+function cached(map, key, ttl) {
+  const hit = map.get(key);
+  return hit && Date.now() - hit.t < ttl ? hit : null;
+}
+function remember(map, key, v) {
+  if (map.size > 5000) map.clear();
+  map.set(key, { t: Date.now(), v });
+  return v;
+}
+
+// ---------- approximate location from the public IP (also gives the ISP name) ----------
+const ipCache = new Map();
+async function ipGeolocate(ip) {
   if (!ip || !net.isIP(ip)) return null;
-  const hit = geoCache.get(ip);
-  if (hit && Date.now() - hit.t < 30 * 60_000) return hit.v;
+  const hit = cached(ipCache, ip, 30 * 60_000);
+  if (hit) return hit.v;
   try {
     const r = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, { signal: AbortSignal.timeout(5000) });
     const d = await r.json();
@@ -86,23 +107,124 @@ async function geolocate(ip) {
           city: d.city, region: d.region, country: d.country,
           lat: d.latitude, lon: d.longitude,
           isp: d.connection?.isp || d.connection?.org || "",
+          source: "ip",
         }
       : null;
-    if (geoCache.size > 5000) geoCache.clear();
-    geoCache.set(ip, { t: Date.now(), v });
-    return v;
+    return remember(ipCache, ip, v);
   } catch {
     return null;
   }
 }
 
-// ---------- build the Telegram message from validated fields only ----------
+// ---------- precise location from nearby Wi-Fi access points ----------
+async function postGeolocate(url, aps, extra = {}) {
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": UA },
+      body: JSON.stringify({
+        considerIp: false,
+        ...extra,
+        wifiAccessPoints: aps.map((a) => ({
+          macAddress: a.mac,
+          signalStrength: a.signal,
+          ...(a.channel ? { channel: a.channel } : {}),
+        })),
+      }),
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!r.ok) return null;
+    const d = await r.json();
+    if (typeof d?.location?.lat !== "number" || typeof d?.location?.lng !== "number") return null;
+    return { lat: d.location.lat, lon: d.location.lng, accuracy: Math.round(d.accuracy) || null, source: "wifi" };
+  } catch {
+    return null;
+  }
+}
+
+async function unwiredLocate(aps) {
+  try {
+    const r = await fetch(`https://${UNWIRED_REGION}.unwiredlabs.com/v2/process`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": UA },
+      body: JSON.stringify({
+        token: UNWIRED_TOKEN,
+        wifi: aps.slice(0, 15).map((a) => ({
+          bssid: a.mac,
+          signal: a.signal,
+          ...(a.channel ? { channel: a.channel } : {}),
+        })),
+        address: 0,
+      }),
+      signal: AbortSignal.timeout(7000),
+    });
+    const d = await r.json();
+    if (d?.status !== "ok" || typeof d.lat !== "number" || typeof d.lon !== "number") return null;
+    return { lat: d.lat, lon: d.lon, accuracy: Math.round(d.accuracy) || null, source: "wifi" };
+  } catch {
+    return null;
+  }
+}
+
+// Try providers in order of accuracy; skip results that are really cell-tower / IP guesses.
+async function wifiLocate(aps) {
+  if (aps.length < 2) return null;
+  const providers = [
+    GOOGLE_KEY && ["Google", () => postGeolocate(`https://www.googleapis.com/geolocation/v1/geolocate?key=${GOOGLE_KEY}`, aps)],
+    UNWIRED_TOKEN && ["Unwired Labs", () => unwiredLocate(aps)],
+    ["Beacon DB", () => postGeolocate("https://api.beacondb.net/v1/geolocate", aps, { fallbacks: { lacf: false, ipf: false } })],
+  ].filter(Boolean);
+  for (const [provider, lookup] of providers) {
+    const g = await lookup();
+    if (g && (!g.accuracy || g.accuracy <= MAX_ACCURACY_M)) return { ...g, provider };
+  }
+  return null;
+}
+
+// ---------- coordinates -> street address (OpenStreetMap Nominatim) ----------
+const addrCache = new Map();
+async function reverseGeocode(lat, lon) {
+  const k = lat.toFixed(4) + "," + lon.toFixed(4);
+  const hit = cached(addrCache, k, 60 * 60_000);
+  if (hit) return hit.v;
+  try {
+    const r = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&lat=${lat}&lon=${lon}`,
+      {
+        headers: { "User-Agent": UA, "Accept-Language": "en" },
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+    const d = await r.json();
+    return remember(addrCache, k, clean(d?.display_name, 220) || null);
+  } catch {
+    return null;
+  }
+}
+
+// ---------- validate what the client sends, build the Telegram message ----------
 function sanitize(raw) {
   const r = raw && typeof raw === "object" ? raw : {};
   const ip = (v) => (net.isIP(String(v ?? "")) ? String(v) : "");
   const mac = (v) => (MAC_RE.test(String(v ?? "")) ? String(v) : "");
+  const aps = Array.isArray(r.aps)
+    ? r.aps
+        .slice(0, 30)
+        .map((a) => {
+          const sig = Number(a?.signal);
+          const ch = Number(a?.channel);
+          return {
+            mac: String(a?.mac ?? "").toLowerCase(),
+            signal: Number.isFinite(sig) ? Math.max(-120, Math.min(0, Math.round(sig))) : -80,
+            channel: Number.isInteger(ch) && ch > 0 && ch < 300 ? ch : undefined,
+          };
+        })
+        .filter((a) => MAC_RE.test(a.mac))
+    : [];
   return {
     test: r.test === true,
+    precise: r.precise === true,
+    aps,
     connection: ["wifi", "ethernet"].includes(r.connection) ? r.connection : "unknown",
     ssid: clean(r.ssid, 64),
     bssid: mac(r.bssid),
@@ -122,7 +244,7 @@ function sanitize(raw) {
   };
 }
 
-function buildMessage(d, publicIp, geo) {
+function buildMessage(d, publicIp, ipGeo, loc, address) {
   const title =
     d.connection === "wifi" ? "Wi-Fi connected" : d.connection === "ethernet" ? "Wired network connected" : "Network connected";
   const L = [`${d.test ? "🧪 <b>Test alert</b> · " : "🔔 "}<b>${title}</b>`, ""];
@@ -142,13 +264,21 @@ function buildMessage(d, publicIp, geo) {
   row("🔌", "Interface", d.interface);
   row("🏷", "MAC", d.mac);
 
-  if (geo) {
+  if (loc?.source === "wifi") {
     L.push("");
-    row("📍", "Location (approx.)", [geo.city, geo.region, geo.country].filter(Boolean).join(", "));
-    row("🏢", "ISP", geo.isp);
-    if (geo.lat != null && geo.lon != null) {
-      L.push(`🗺 <a href="https://www.google.com/maps?q=${geo.lat},${geo.lon}">Open in Maps</a>`);
+    row("📍", "Location", address || `${loc.lat.toFixed(5)}, ${loc.lon.toFixed(5)}`);
+    row("🎯", "Accuracy", loc.accuracy ? `±${loc.accuracy} m (Wi-Fi positioning)` : "Wi-Fi positioning");
+    row("🧭", "Coordinates", `${loc.lat.toFixed(6)}, ${loc.lon.toFixed(6)}`);
+    row("🏢", "ISP", ipGeo?.isp);
+    L.push(`🗺 <a href="https://www.google.com/maps?q=${loc.lat},${loc.lon}">Open in Maps</a>`);
+  } else if (ipGeo) {
+    L.push("");
+    row("📍", "Location (approx., from IP)", [ipGeo.city, ipGeo.region, ipGeo.country].filter(Boolean).join(", "));
+    row("🏢", "ISP", ipGeo.isp);
+    if (ipGeo.lat != null && ipGeo.lon != null) {
+      L.push(`🗺 <a href="https://www.google.com/maps?q=${ipGeo.lat},${ipGeo.lon}">Open in Maps</a>`);
     }
+    if (d.precise) L.push("ℹ️ Precise location unavailable here - showing the IP-based area.");
   }
 
   L.push("");
@@ -178,23 +308,18 @@ app.use(express.static(path.join(__dirname, "public")));
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
-app.get("/api/config", (_req, res) =>
-  res.json({ botUsername: BOT_USERNAME, githubUrl: GITHUB_URL }),
-);
+app.get("/api/config", (_req, res) => res.json({ botUsername: BOT_USERNAME, githubUrl: GITHUB_URL }));
 
-// Client download: the relay's own URL is baked in, so users never edit anything.
-app.get("/download/kali-alert-ctl", (req, res) => {
+app.get("/download/kali-alert-ctl", (_req, res) => {
   const file = [path.join(__dirname, "kali-alert-ctl"), path.join(__dirname, "..", "kali-alert-ctl")].find((p) =>
     fs.existsSync(p),
   );
   if (!file) return res.status(404).type("text/plain").send("kali-alert-ctl not found on server");
-  const origin = PUBLIC_URL || `${req.protocol}://${req.get("host")}`;
-  const body = fs.readFileSync(file, "utf8").split("https://YOUR-RENDER-URL.onrender.com").join(origin);
   res.set({
     "Content-Type": "application/octet-stream",
     "Content-Disposition": 'attachment; filename="kali-alert-ctl"',
   });
-  res.send(body);
+  res.send(fs.readFileSync(file));
 });
 
 app.post("/api/notify", async (req, res) => {
@@ -209,9 +334,13 @@ app.post("/api/notify", async (req, res) => {
   }
   if (!chatLimit(chatId)) return res.status(429).json({ ok: false, error: "Too many alerts for this chat" });
 
+  const d = sanitize(req.body?.data);
   const publicIp = clientIp(req);
-  const geo = await geolocate(publicIp);
-  const text = buildMessage(sanitize(req.body?.data), publicIp, geo);
+
+  // Precise Wi-Fi location only if the user granted permission on their machine.
+  const [ipGeo, wifiLoc] = await Promise.all([ipGeolocate(publicIp), d.precise ? wifiLocate(d.aps) : null]);
+  const address = wifiLoc ? await reverseGeocode(wifiLoc.lat, wifiLoc.lon) : null;
+  const text = buildMessage(d, publicIp, ipGeo, wifiLoc, address);
 
   try {
     const r = await tg("sendMessage", {
@@ -227,13 +356,21 @@ app.post("/api/notify", async (req, res) => {
         error: blocked ? "Telegram refused the message - open the bot and tap Start" : "Telegram error",
       });
     }
+    if (wifiLoc) {
+      tg("sendLocation", {
+        chat_id: chatId,
+        latitude: wifiLoc.lat,
+        longitude: wifiLoc.lon,
+        horizontal_accuracy: wifiLoc.accuracy ? Math.min(1500, wifiLoc.accuracy) : undefined,
+      }).catch(() => {});
+    }
     return res.json({ ok: true });
   } catch {
     return res.status(502).json({ ok: false, error: "Could not reach Telegram" });
   }
 });
 
-// Telegram webhook: /start replies with the user's Link Code (no @userinfobot needed)
+// Telegram webhook: /start replies with the user's Link Code
 app.post("/telegram/webhook", (req, res) => {
   if (req.get("x-telegram-bot-api-secret-token") !== WEBHOOK_SECRET) return res.sendStatus(403);
   res.sendStatus(200);
@@ -275,9 +412,7 @@ async function registerWebhook() {
       allowed_updates: ["message"],
     });
     console.log("Telegram webhook:", r.ok ? "registered" : "failed - " + (r.data.description || r.status));
-    await tg("setMyCommands", {
-      commands: [{ command: "start", description: "Get your Link Code" }],
-    });
+    await tg("setMyCommands", { commands: [{ command: "start", description: "Get your Link Code" }] });
   } catch (err) {
     console.warn("Webhook registration error:", err.message);
   }

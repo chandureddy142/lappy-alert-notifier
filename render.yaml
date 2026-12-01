@@ -15,3 +15,7 @@ services:
         value: lappyalertnotifierbot
       - key: GITHUB_URL
         sync: false
+      - key: GOOGLE_GEOLOCATION_KEY
+        sync: false
+      - key: UNWIRED_TOKEN
+        sync: false
