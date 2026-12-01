@@ -150,7 +150,10 @@ async function postGeolocate(url, aps, extra = {}) {
   }
 }
 
+let unwiredBlocked = false; // set when Unwired says this token has no Wi-Fi access, to stop wasting quota
+
 async function unwiredLocate(aps) {
+  if (unwiredBlocked) return null;
   try {
     const r = await fetch(`https://${UNWIRED_REGION}.unwiredlabs.com/v2/process`, {
       method: "POST",
@@ -169,6 +172,10 @@ async function unwiredLocate(aps) {
     const d = await r.json();
     if (d?.status !== "ok" || typeof d.lat !== "number" || typeof d.lon !== "number") {
       console.log(`[geo] Unwired Labs: HTTP ${r.status}, status=${d?.status}, message=${d?.message ?? "-"}, aps=${aps.length}`);
+      if (/not enabled/i.test(String(d?.message ?? ""))) {
+        unwiredBlocked = true;
+        console.log("[geo] Unwired Labs disabled until restart (Wi-Fi access is not enabled for this token).");
+      }
       return null;
     }
     console.log(`[geo] Unwired Labs: ok, accuracy=${d.accuracy}m, aps=${aps.length}`);
