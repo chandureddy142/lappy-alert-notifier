@@ -133,9 +133,17 @@ async function postGeolocate(url, aps, extra = {}) {
       }),
       signal: AbortSignal.timeout(7000),
     });
-    if (!r.ok) return null;
+    const host = new URL(url).hostname;
+    if (!r.ok) {
+      console.log(`[geo] ${host}: HTTP ${r.status}, aps=${aps.length}`);
+      return null;
+    }
     const d = await r.json();
-    if (typeof d?.location?.lat !== "number" || typeof d?.location?.lng !== "number") return null;
+    if (typeof d?.location?.lat !== "number" || typeof d?.location?.lng !== "number") {
+      console.log(`[geo] ${host}: no location in reply, aps=${aps.length}`);
+      return null;
+    }
+    console.log(`[geo] ${host}: ok, accuracy=${d.accuracy}m, aps=${aps.length}`);
     return { lat: d.location.lat, lon: d.location.lng, accuracy: Math.round(d.accuracy) || null, source: "wifi" };
   } catch {
     return null;
@@ -159,7 +167,11 @@ async function unwiredLocate(aps) {
       signal: AbortSignal.timeout(7000),
     });
     const d = await r.json();
-    if (d?.status !== "ok" || typeof d.lat !== "number" || typeof d.lon !== "number") return null;
+    if (d?.status !== "ok" || typeof d.lat !== "number" || typeof d.lon !== "number") {
+      console.log(`[geo] Unwired Labs: HTTP ${r.status}, status=${d?.status}, message=${d?.message ?? "-"}, aps=${aps.length}`);
+      return null;
+    }
+    console.log(`[geo] Unwired Labs: ok, accuracy=${d.accuracy}m, aps=${aps.length}`);
     return { lat: d.lat, lon: d.lon, accuracy: Math.round(d.accuracy) || null, source: "wifi" };
   } catch {
     return null;
@@ -177,6 +189,7 @@ async function wifiLocate(aps) {
   for (const [provider, lookup] of providers) {
     const g = await lookup();
     if (g && (!g.accuracy || g.accuracy <= MAX_ACCURACY_M)) return { ...g, provider };
+    if (g) console.log(`[geo] ${provider}: result too vague (${g.accuracy} m), skipped`);
   }
   return null;
 }
@@ -278,7 +291,13 @@ function buildMessage(d, publicIp, ipGeo, loc, address) {
     if (ipGeo.lat != null && ipGeo.lon != null) {
       L.push(`🗺 <a href="https://www.google.com/maps?q=${ipGeo.lat},${ipGeo.lon}">Open in Maps</a>`);
     }
-    if (d.precise) L.push("ℹ️ Precise location unavailable here - showing the IP-based area.");
+    if (d.precise) {
+      L.push(
+        d.aps.length < 2
+          ? `ℹ️ Precise location unavailable: the laptop saw only ${d.aps.length} Wi-Fi network(s). Virtual machines and Ethernet-only machines cannot scan Wi-Fi, so this shows the IP-based area.`
+          : `ℹ️ Precise location unavailable: ${d.aps.length} Wi-Fi networks were sent but no location service matched them (token/region problem, or no coverage here). Showing the IP-based area.`,
+      );
+    }
   }
 
   L.push("");
