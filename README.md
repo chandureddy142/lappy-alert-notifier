@@ -24,7 +24,7 @@ Get a Telegram alert (Wi-Fi name, IP addresses, precise location, time, device i
    curl -fsSL https://lappy-alert-relay.onrender.com/download/kali-alert-ctl -o kali-alert-ctl
    python3 kali-alert-ctl
    ```
-3. Paste the Link Code, answer **Y** to *Allow precise location?*, and send a test alert.
+3. Paste the Link Code and answer **Y** to *Allow precise location?*. Setup then authorises the system location service (GeoClue) automatically; your password may be asked **once** for that step. Then send a test alert.
 4. From then on, run `kali-alert-ctl` from any folder. Alerts are sent by a background service (systemd user service) that starts at boot/login.
 
 Requires NetworkManager and Python 3 (both default on Kali).

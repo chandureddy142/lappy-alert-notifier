@@ -253,6 +253,7 @@ function sanitize(raw) {
         accuracy: Number.isFinite(acc) && acc > 0 && acc < 100000 ? Math.round(acc) : null,
         name: clean(p.name, 40),
         live: p.live === true,
+        os: p.source === "os_geoclue",
       };
     })(),
     aps,
@@ -299,7 +300,8 @@ function buildMessage(d, publicIp, ipGeo, loc, address) {
     L.push("");
     row("📍", "Location", address || `${loc.lat.toFixed(5)}, ${loc.lon.toFixed(5)}`);
     const how =
-      loc.source === "browser" ? "live browser location"
+      loc.source === "os" ? "OS location service"
+      : loc.source === "browser" ? "live browser location"
       : loc.source === "saved" ? `saved place${loc.name ? ' "' + loc.name + '"' : ""}, browser location`
       : "Wi-Fi positioning";
     row("🎯", "Accuracy", loc.accuracy ? `±${loc.accuracy} m (${how})` : how);
@@ -383,7 +385,7 @@ app.post("/api/notify", async (req, res) => {
     ipGeolocate(publicIp),
     d.precise && !d.saved ? wifiLocate(d.aps) : null,
   ]);
-  const wifiLoc = d.saved ? { ...d.saved, source: d.saved.live ? "browser" : "saved" } : wifiFix;
+  const wifiLoc = d.saved ? { ...d.saved, source: d.saved.live ? "browser" : d.saved.os ? "os" : "saved" } : wifiFix;
   const address = wifiLoc ? await reverseGeocode(wifiLoc.lat, wifiLoc.lon) : null;
   const text = buildMessage(d, publicIp, ipGeo, wifiLoc, address);
 

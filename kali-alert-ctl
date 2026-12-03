@@ -225,13 +225,22 @@ def collect(precise):
     if precise:
         data["aps"] = aps
         cfg = load_config()
-        live = background_fix(cfg["browser"]) if cfg.get("live_location") and cfg.get("browser") else None
-        key, _ = place_key()
-        place = (cfg.get("places") or {}).get(key) if key else None
-        if live:
-            data["saved_place"] = {**live, "name": "", "live": True}
-        elif place:
-            data["saved_place"] = {k: place.get(k) for k in ("lat", "lon", "accuracy", "name")}
+        os_loc = os_location_fix()
+        if os_loc and os_loc["accuracy"] and os_loc["accuracy"] > OS_MAX_ACCURACY_M:
+            log("GeoClue fix too vague (%s m), trying other sources" % os_loc["accuracy"])
+            os_loc = None
+        elif not os_loc:
+            log("GeoClue unavailable: %s" % (_os_loc_error or "unknown reason"))
+        if os_loc:
+            data["saved_place"] = {**os_loc, "name": "", "source": "os_geoclue"}
+        else:
+            live = background_fix(cfg["browser"]) if cfg.get("live_location") and cfg.get("browser") else None
+            key, _ = place_key()
+            place = (cfg.get("places") or {}).get(key) if key else None
+            if live:
+                data["saved_place"] = {**live, "name": "", "live": True}
+            elif place:
+                data["saved_place"] = {k: place.get(k) for k in ("lat", "lon", "accuracy", "name")}
     return data
 
 
@@ -368,6 +377,164 @@ def capture_browser_location(timeout=150, chrome=None, headless=False):
         except OSError:
             pass
     return result or None
+
+
+# ------------------------------------------- OS location service (GeoClue2 over D-Bus)
+GEOCLUE = "org.freedesktop.GeoClue2"
+GEOCLUE_CLIENT_IFACE = GEOCLUE + ".Client"
+GEOCLUE_LOCATION_IFACE = GEOCLUE + ".Location"
+OS_MAX_ACCURACY_M = 3000  # a vaguer fix is really a city/IP guess, so collect() moves on to the next source
+_os_loc_error = ""  # why the last os_location_fix() returned None (shown by --locate-test)
+
+
+def _gdbus(path, method, *args, timeout=8):
+    """One `gdbus call` on the system bus. Returns stdout, or None (reason in _os_loc_error)."""
+    global _os_loc_error
+    cmd = ["gdbus", "call", "--system", "--dest", GEOCLUE, "--object-path", path, "--method", method] + list(args)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=max(1, timeout))
+    except FileNotFoundError:
+        _os_loc_error = "gdbus not found (install it: sudo apt install libglib2.0-bin)"
+        return None
+    except subprocess.TimeoutExpired:
+        _os_loc_error = "gdbus call timed out"
+        return None
+    except OSError as e:
+        _os_loc_error = "gdbus failed to run: %s" % e
+        return None
+    if r.returncode != 0:
+        lines = (r.stderr or r.stdout or "").strip().splitlines()
+        _os_loc_error = lines[-1][:200] if lines else "gdbus exited with code %d" % r.returncode
+        return None
+    return r.stdout.strip()
+
+
+def os_location_fix(timeout=15):
+    """Ask GeoClue2 (the Linux location service) for the current position.
+
+    Returns {"lat", "lon", "accuracy"} or None - never raises. If GeoClue is missing, not
+    authorised for 'kali-alert-ctl', or has no fix in time, the reason is left in _os_loc_error.
+    """
+    global _os_loc_error
+    _os_loc_error = ""
+    if not shutil.which("gdbus"):
+        _os_loc_error = "gdbus not found (install it: sudo apt install libglib2.0-bin)"
+        return None
+    deadline = time.time() + max(3, timeout)
+    left = lambda: min(8, deadline - time.time())
+    client = None
+    try:
+        out = _gdbus("/org/freedesktop/GeoClue2/Manager", GEOCLUE + ".Manager.GetClient", timeout=left())
+        if out is None:
+            return None
+        m = re.search(r"'(/org/freedesktop/GeoClue2/Client/[^']+)'", out)
+        if not m:
+            _os_loc_error = "unexpected GetClient reply: %s" % out[:80]
+            return None
+        client = m.group(1)
+        props = "org.freedesktop.DBus.Properties"
+        for prop, value in (("DesktopId", "<'kali-alert-ctl'>"), ("RequestedAccuracyLevel", "<uint32 8>")):  # 8 = EXACT
+            if _gdbus(client, props + ".Set", GEOCLUE_CLIENT_IFACE, prop, value, timeout=left()) is None:
+                return None
+        if _gdbus(client, GEOCLUE_CLIENT_IFACE + ".Start", timeout=left()) is None:
+            return None
+        loc_path = None
+        while time.time() < deadline:
+            out = _gdbus(client, props + ".Get", GEOCLUE_CLIENT_IFACE, "Location", timeout=left())
+            if out is None:
+                return None
+            m = re.search(r"'(/[^']*)'", out)
+            if m and m.group(1) != "/":  # '/' means "no location yet"
+                loc_path = m.group(1)
+                break
+            time.sleep(0.5)
+        if not loc_path:
+            _os_loc_error = "no location fix from GeoClue within %ds" % timeout
+            return None
+        vals = {}
+        for prop in ("Latitude", "Longitude", "Accuracy"):
+            out = _gdbus(loc_path, props + ".Get", GEOCLUE_LOCATION_IFACE, prop, timeout=left())
+            if out is None:
+                return None
+            m = re.search(r"<\s*(?:double\s+)?(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*>", out)
+            if not m:
+                _os_loc_error = "unreadable %s from GeoClue: %s" % (prop, out[:60])
+                return None
+            vals[prop] = float(m.group(1))
+        lat, lon, acc = vals["Latitude"], vals["Longitude"], vals["Accuracy"]
+        if abs(lat) > 90 or abs(lon) > 180:
+            _os_loc_error = "GeoClue returned out-of-range coordinates"
+            return None
+        return {"lat": lat, "lon": lon, "accuracy": max(1, int(round(acc))) if acc > 0 else None}
+    except Exception as e:  # never let a D-Bus oddity break the alert
+        _os_loc_error = "unexpected error: %s" % e
+        return None
+    finally:
+        if client:
+            err = _os_loc_error
+            _gdbus(client, GEOCLUE_CLIENT_IFACE + ".Stop", timeout=3)
+            _os_loc_error = err  # a failing Stop must not hide the real reason
+
+
+# ---------------------------- one-time system authorisation for the OS location service
+GEOCLUE_CONF = "/etc/geoclue/conf.d/90-kali-alert-ctl.conf"
+
+
+def build_geoclue_script(install_pkgs=True, conf=GEOCLUE_CONF):
+    """Root-side shell snippet: install GeoClue if missing, authorise kali-alert-ctl, restart the service."""
+    lines = ["set -e"]
+    if install_pkgs:
+        lines += [
+            "if command -v apt-get >/dev/null 2>&1; then",
+            "  dpkg -s geoclue-2.0 >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y geoclue-2.0",
+            "  command -v gdbus >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y libglib2.0-bin",
+            "fi",
+        ]
+    lines += [
+        "mkdir -p '%s'" % os.path.dirname(conf),
+        "printf '[kali-alert-ctl]\\nallowed=true\\nsystem=false\\nusers=\\n' > '%s'" % conf,
+        "systemctl restart geoclue >/dev/null 2>&1 || true",
+    ]
+    return "\n".join(lines)
+
+
+def run_privileged(script, timeout=420):
+    """Run a shell snippet as root through sudo (or pkexec). The password prompt appears in this terminal."""
+    for tool in ("sudo", "pkexec"):
+        if shutil.which(tool):
+            try:
+                return subprocess.run([tool, "sh", "-c", script], timeout=timeout).returncode == 0
+            except (subprocess.TimeoutExpired, OSError):
+                return False
+    return False
+
+
+def os_location_authorised():
+    return os.path.exists(GEOCLUE_CONF) and bool(shutil.which("gdbus"))
+
+
+def setup_os_location():
+    """Part of first-time setup: make GeoClue usable by this tool, then check that it works."""
+    print("\n--- System location service (GeoClue) ---")
+    if os_location_authorised():
+        print("Already authorised.")
+    else:
+        print("Authorising kali-alert-ctl to use the system location service (installs GeoClue if needed).")
+        print("Your password may be asked once - this is the only step that needs administrator rights.")
+        if not run_privileged(build_geoclue_script()):
+            print("Could not authorise it automatically. Alerts will use the other location sources.")
+            print("To do it by hand: sudo apt install geoclue-2.0 libglib2.0-bin, then add this to")
+            print("/etc/geoclue/geoclue.conf and run 'sudo systemctl restart geoclue':")
+            print("  [kali-alert-ctl]\n  allowed=true\n  system=false\n  users=")
+            return False
+    print("Checking the OS location (up to 15s)...")
+    fix = os_location_fix()
+    if fix:
+        print("OS location works%s." % (" (accuracy about %s m)" % fix["accuracy"] if fix["accuracy"] else ""))
+        return True
+    print("OS location not available yet: %s" % (_os_loc_error or "unknown reason"))
+    print("Other location sources will be used. You can re-test any time with: kali-alert-ctl --locate-test")
+    return False
 
 
 def background_fix(chrome, timeout=30):
@@ -608,6 +775,8 @@ def cmd_location(cfg):
             print("Only %d Wi-Fi network(s) visible (or no Wi-Fi adapter). Alerts will fall back to"
                   " IP location until Wi-Fi scanning works." % len(aps))
     save_config(cfg)
+    if cfg["precise_location"]:
+        setup_os_location()
 
 
 def cmd_setup(cfg):
@@ -652,6 +821,7 @@ def cmd_status(cfg):
         print("Relay reachable    : NO (%s)" % getattr(e, "reason", e))
     _, aps = wifi_scan(rescan=False)
     print("Wi-Fi networks seen: %d" % len(aps))
+    print("OS location (GeoClue): %s" % ("authorised" if os_location_authorised() else "not authorised (menu 2 sets it up)"))
     print("Background location: %s" % ("on (%s)" % cfg["browser"] if cfg.get("live_location") else "off"))
     places = cfg.get("places") or {}
     print("Saved places       : %s" % (", ".join(p.get("name") or k for k, p in places.items()) or "none"))
@@ -674,6 +844,9 @@ def cmd_uninstall():
     shutil.rmtree(CONF_DIR, ignore_errors=True)
     shutil.rmtree(STATE_DIR, ignore_errors=True)
     remove_path_lines()
+    if os.path.exists(GEOCLUE_CONF):
+        print("Removing the location-service authorisation (password may be asked)...")
+        run_privileged("rm -f '%s'; systemctl restart geoclue >/dev/null 2>&1 || true" % GEOCLUE_CONF)
     print("Removed. Bye!")
     sys.exit(0)
 
@@ -720,7 +893,7 @@ def main():
     ap.add_argument("--test", action="store_true", help="send a test alert and exit")
     ap.add_argument("--watch", action="store_true", help=argparse.SUPPRESS)  # used by the background service
     ap.add_argument("--remove-legacy", action="store_true", help="remove the old v2 system-wide install (needs sudo)")
-    ap.add_argument("--locate-test", action="store_true", help="test the background browser location and exit")
+    ap.add_argument("--locate-test", action="store_true", help="test the OS (GeoClue) and background-browser location and exit")
     ap.add_argument("--version", action="version", version=VERSION)
     args = ap.parse_args()
     if args.remove_legacy:
@@ -731,10 +904,17 @@ def main():
         return watch()
     if args.locate_test:
         cfg = load_config()
-        if not cfg.get("browser"):
-            sys.exit("Background location is not set up. Run kali-alert-ctl > 3) Save this place first.")
-        print("Asking Chrome in the background (up to 30s)...")
-        print(background_fix(cfg["browser"]) or "No location returned - the browser permission may not have been granted.")
+        print("Asking the OS location service (GeoClue2, up to 15s)...")
+        fix = os_location_fix()
+        if fix:
+            print("OS location: %s" % fix)
+            return
+        print("OS location unavailable: %s" % (_os_loc_error or "unknown reason"))
+        if cfg.get("browser"):
+            print("Trying the background browser instead (up to 30s)...")
+            print(background_fix(cfg["browser"]) or "No location returned - the browser permission may not have been granted.")
+        else:
+            print("No background browser is set up either (kali-alert-ctl > 3) Save this place).")
         return
     if args.test:
         sys.exit(cmd_notify(test=True))
